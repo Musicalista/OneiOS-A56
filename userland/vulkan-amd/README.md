@@ -24,7 +24,17 @@ are identical apart from whitespace, checked 2026-12-03). What it lacked is a tr
   those options, not through `build.sh` itself.
 - **Not done:** the iOS build (the build machine had no iOS toolchain: `out/` with ld64, the SDK and the stubs was
   gone), the probe that lists the device and runs a NOP through RADV, any run on the phone.
-- Open: the guest is iOS 16.5 (20F66); `scripts/ios/env.sh` links against iOS 27 stubs (`out/ios27-tbd`). The
-  dylib needs stubs made from 20F66's shared cache (`IOS_TBD`, `IOS_MIN=16.0`), or it may not load.
+- The guest is iOS 16.5 (20F66) and its shared cache is **arm64, not arm64e** (`dyld_v1   arm64`, the iPhone10,3
+  cache). The dylib must be built for `arm64-apple-ios16.0` (`IOS_TARGET`, `IOS_MIN=16.0`) and linked against
+  20F66's stubs, not `scripts/ios/env.sh`'s iOS 27 default. Those stubs were made on 2026-12-03 in the WSL tree
+  (`out/ios16-tbd`, 2735 stubs, 0 failed, target `arm64-ios`): the cache was copied from the release image's
+  `os.img` (`System/Cryptexes/OS/System/Library/Caches/com.apple.dyld`, apfs-fuse), its header's
+  `symbolFileUUID` (offset 0x190) zeroed in the copy because the image has no `.symbols` subcache and `ipsw`
+  refuses the cache without it, then `scripts/ios/make-tbds.py --cache out/ios16-cache/dyld_shared_cache_arm64
+  --out out/ios16-tbd` (the existing Python script; `oneios-tool` has no stub command). IOKit's stub is at
+  `System/Library/Frameworks/IOKit.framework/Versions/A/IOKit.tbd` (iOS 16's install name): the linker may need
+  an `IOKit.framework/IOKit.tbd` link next to it.
+- Still missing for the iOS build: the iPhoneOS SDK's headers (Xcode `.xip`, `xtool sdk install`). ld64 with TAPI
+  is built (`scripts/setup/ios-toolchain.sh --ld`, ld64-956.6, 2026-12-03).
 - Guesses to check on the phone: that the kernel's `WAIT_FENCE` answers `kIOReturnTimeout` (or Busy) for a fence
   not reached with timeout 0 (the sync provider polls with it), and that the host fences ring 0 submissions.
