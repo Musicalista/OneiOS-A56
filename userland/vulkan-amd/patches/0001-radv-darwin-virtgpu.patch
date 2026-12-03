@@ -1,0 +1,229 @@
+diff --git a/src/amd/common/virtio/amdgpu_virtio_device.c b/src/amd/common/virtio/amdgpu_virtio_device.c
+index eecfd6a..7c643a1 100644
+--- a/src/amd/common/virtio/amdgpu_virtio_device.c
++++ b/src/amd/common/virtio/amdgpu_virtio_device.c
+@@ -197,9 +197,15 @@ int amdvgpu_device_initialize(int fd, uint32_t *drm_major, uint32_t *drm_minor,
+    *drm_minor = dev->vdev->caps.version_minor;
+ 
+ init_sync_provider:
++#ifdef __APPLE__
++   /* OneiOS: the Darwin connection keeps its sync objects itself (vdrm_darwin.c); the device owns the provider and
++    * its clone() returns the same one, so the caller's finalize() is harmless. */
++   *p = vdrm_darwin_get_sync(dev->vdev);
++#else
+    *p = vdrm_vpipe_get_sync(dev->vdev);
+    if (!(*p))
+       *p = util_sync_provider_drm(dev->fd);
++#endif
+ 
+    return 0;
+ }
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index 504920c..6c870d4 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -294,7 +294,12 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+          fprintf(stderr, "radv: Failed to open log file: %s.\n", filename);
+    }
+ 
++#ifdef __APPLE__
++   /* OneiOS: no DRM devices to list; the guest's virtio GPU is the only one (radv_physical_device.c). */
++   instance->vk.physical_devices.enumerate = radv_enumerate_darwin_physical_devices;
++#else
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
++#endif
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
+ 
+    if (instance->debug_flags & RADV_DEBUG_STARTUP)
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index ac30467..b072f4d 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2569,9 +2569,19 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ #else
+    VkResult result;
+    int fd = -1;
+-   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+    enum radv_drm_device_type drm_device_type;
++   const char *path;
+    drmVersionPtr version;
++#ifdef __APPLE__
++   /* OneiOS: one device, the hosted XNU guest's virtio GPU, reached through the accelerator's user client
++    * (vdrm_darwin.c). No DRM nodes: like vpipe, the winsys runs with fd -1. */
++   (void)version;
++   assert(drm_device == NULL);
++   path = "IOAcceleratorES";
++   drm_device_type = RADV_DRM_DEVICE_AMDGPU_VPIPE;
++   goto darwin_device;
++#endif
++   path = drm_device->nodes[DRM_NODE_RENDER];
+ 
+    fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+@@ -2610,6 +2620,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    }
+    drmFreeVersion(version);
+ 
++#ifdef __APPLE__
++darwin_device:
++#endif
+    if (instance->debug_flags & RADV_DEBUG_STARTUP)
+       fprintf(stderr, "radv: info: Found device '%s'.\n", path);
+ 
+@@ -2672,7 +2685,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->sync_types[num_sync_types++] = NULL;
+    pdev->vk.supported_sync_types = pdev->sync_types;
+ 
+-   if (instance->vk.enabled_extensions.KHR_display) {
++   if (instance->vk.enabled_extensions.KHR_display && drm_device) {
+       pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
+       if (pdev->wsi_master_fd >= 0) {
+          uint32_t accel_working = 0;
+@@ -2820,6 +2833,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ 
+    struct stat primary_stat = {0}, render_stat = {0};
+ 
++   if (!drm_device) {
++      /* OneiOS (Darwin): no nodes and no PCI bus; the device IDs stay 0. */
++      pdev->available_nodes = 0;
++      memset(&pdev->bus_info, 0, sizeof(pdev->bus_info));
++      goto nodes_done;
++   }
++
+    pdev->available_nodes = drm_device->available_nodes;
+    pdev->bus_info = *drm_device->businfo.pci;
+ 
+@@ -2839,6 +2859,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    }
+    pdev->render_devid = render_stat.st_rdev;
+ 
++nodes_done:
+    if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
+       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
+       goto fail;
+@@ -2908,6 +2929,23 @@ fail_fd:
+ #endif
+ }
+ 
++#ifdef __APPLE__
++/* OneiOS: the instance's physical_devices.enumerate on Darwin. One device at most: the guest's virtio GPU, when the
++ * host serves an amdgpu context (vdrm_darwin_connect answers nothing for another context type). */
++VkResult
++radv_enumerate_darwin_physical_devices(struct vk_instance *vk_instance)
++{
++   struct radv_physical_device *pdev;
++   VkResult result = radv_physical_device_try_create((struct radv_instance *)vk_instance, NULL, &pdev);
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER || result == VK_ERROR_INITIALIZATION_FAILED)
++      return VK_SUCCESS; /* no device: an empty list, as on a machine without the GPU */
++   if (result != VK_SUCCESS)
++      return result;
++   list_addtail(&pdev->vk.link, &vk_instance->physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif
++
+ VkResult
+ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
+ {
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index 5bb3af3..0f0acf3 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -273,6 +273,9 @@ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
+ 
+ VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
+                                     struct vk_physical_device **out);
++#ifdef __APPLE__
++VkResult radv_enumerate_darwin_physical_devices(struct vk_instance *vk_instance);
++#endif
+ 
+ void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
+ 
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+index c47d421..a7b10c5 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+@@ -360,7 +360,9 @@ radv_amdgpu_winsys_query_info(int fd, uint64_t debug_flags, bool is_virtio, stru
+    info->base.ip[AMD_IP_SDMA].num_queues = MIN2(info->base.ip[AMD_IP_SDMA].num_queues, MAX_RINGS_PER_TYPE);
+    info->base.ip[AMD_IP_COMPUTE].num_queues = MIN2(info->base.ip[AMD_IP_COMPUTE].num_queues, MAX_RINGS_PER_TYPE);
+ 
+-   info->syncobj_sync_type = vk_drm_syncobj_get_type(fd);
++   /* With no DRM fd (vpipe, OneiOS's Darwin transport) the sync objects are the device's own provider's. */
++   info->syncobj_sync_type = fd >= 0 ? vk_drm_syncobj_get_type(fd)
++                                     : vk_drm_syncobj_get_type_from_provider(ac_drm_device_get_sync_provider(dev));
+ 
+    /* Determine which context priorities are supported. */
+    for (uint32_t p = RADEON_CTX_PRIORITY_LOW; p <= RADEON_CTX_PRIORITY_REALTIME; p++) {
+diff --git a/src/virtio/vdrm/meson.build b/src/virtio/vdrm/meson.build
+index 941e23c..3a781ae 100644
+--- a/src/virtio/vdrm/meson.build
++++ b/src/virtio/vdrm/meson.build
+@@ -7,14 +7,15 @@ libvdrm_c_args = [no_override_init_args, soong_compat_c_args]
+ if with_amdgpu_virtio
+   libvdrm_c_args += ['-DENABLE_DRM_AMDGPU']
+ endif
++if host_machine.system() == 'darwin'
++  # OneiOS: the hosted XNU guest's accelerator user client (vdrm_darwin.c) is the only transport.
++  libvdrm_files = ['vdrm.c', 'vdrm.h', 'vdrm_darwin.c']
++else
++  libvdrm_files = ['vdrm.c', 'vdrm.h', 'vdrm_virtgpu.c', 'vdrm_vpipe.c']
++endif
+ libvdrm = static_library(
+   'libvdrm',
+-  [
+-    'vdrm.c',
+-    'vdrm.h',
+-    'vdrm_virtgpu.c',
+-    'vdrm_vpipe.c',
+-  ],
++  libvdrm_files,
+   include_directories : [
+     inc_include,
+     inc_src,
+diff --git a/src/virtio/vdrm/vdrm.c b/src/virtio/vdrm/vdrm.c
+index d09df9b..48ba711 100644
+--- a/src/virtio/vdrm/vdrm.c
++++ b/src/virtio/vdrm/vdrm.c
+@@ -8,19 +8,29 @@
+ 
+ #include "vdrm.h"
+ 
++#ifdef __APPLE__
++struct vdrm_device * vdrm_darwin_connect(uint32_t context_type);
++#else
+ struct vdrm_device * vdrm_virtgpu_connect(int fd, uint32_t context_type);
+ struct vdrm_device * vdrm_vpipe_connect(uint32_t context_type);
++#endif
+ 
+ struct vdrm_device *
+ vdrm_device_connect(int fd, uint32_t context_type)
+ {
+    struct vdrm_device *vdev;
+ 
++#ifdef __APPLE__
++   /* OneiOS: no DRM device nodes; the accelerator's user client is the transport (vdrm_darwin.c). */
++   (void)fd;
++   vdev = vdrm_darwin_connect(context_type);
++#else
+    if (fd >= 0) {
+       vdev = vdrm_virtgpu_connect(fd, context_type);
+    } else {
+       vdev = vdrm_vpipe_connect(context_type);
+    }
++#endif
+ 
+    if (!vdev)
+       return NULL;
+diff --git a/src/virtio/vdrm/vdrm.h b/src/virtio/vdrm/vdrm.h
+index 5961963..4707cc0 100644
+--- a/src/virtio/vdrm/vdrm.h
++++ b/src/virtio/vdrm/vdrm.h
+@@ -177,6 +177,8 @@ vdrm_bo_close(struct vdrm_device *vdev, uint32_t handle)
+  */
+ struct util_sync_provider;
+ struct util_sync_provider *vdrm_vpipe_get_sync(struct vdrm_device *vdrm);
++/* OneiOS: the sync objects of a Darwin connection (vdrm_darwin.c), owned by the device; NULL for another device. */
++struct util_sync_provider *vdrm_darwin_get_sync(struct vdrm_device *vdrm);
+ 
+ #ifdef __cplusplus
+ } /* end of extern "C" */

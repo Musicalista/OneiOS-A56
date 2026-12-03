@@ -926,3 +926,10 @@ response pool) and a guest probe were written on 2026-11-13/14 outside this repo
 Results then: native submits and fences on the host PASS; a GFX NOP from the guest kernel through virtio PASS;
 iOS 16.5's UI with `vgpu-3d=1` black. Missing: a Darwin Vulkan driver for this protocol and Metal on it. The A56's
 sessions run `--gpu 2d` (60 Hz since 2026-11-21).
+
+The Darwin Vulkan driver (2026-12-03, `userland/vulkan-amd/README.md`): Mesa's RADV with its `amdgpu_virtio` winsys
+(same wire protocol as the host renderer), plus `vdrm_darwin.c`, a vdrm transport over the accelerator's user client
+(`DROIDVM_VIRTGPU_*`) with in-process sync objects, and a patch that lets RADV list one device with no DRM node.
+Compiled: the transport (syntax check, stand-in IOKit header) and the patched tree's Linux RADV. Not built for iOS
+yet (no iOS toolchain on the build machine), not run. Next: the iOS build against 20F66 stubs, a probe that lists the
+device and runs a NOP through RADV on the phone, then Metal on top.
